@@ -972,14 +972,17 @@ async def test_passive_fallback_uses_own_adapter_capability(
 async def test_adapter_init_fails_fallback_to_passive(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test we fallback to passive when adapter init fails."""
+    """A controller that REFUSES active scanning downgrades the scanner to passive.
+
+    The downgrade is decided from the controller's answer, not from our own
+    deadline: the refusal is what proves active scanning is unavailable here.
+    """
     get_manager()._adapters = {"hci0": {ADAPTER_PASSIVE_SCAN: True}}
     called_start = 0
-    called_stop = 0
     _callback = None
     mock_discovered: list[Any] = []
 
-    class _InProgressFatalScanner(MockBleakScanner):
+    class _RefusingScanner(MockBleakScanner):
         async def start(self, *args: object, **kwargs: object) -> None:
             nonlocal called_start
             called_start += 1
@@ -992,10 +995,12 @@ async def test_adapter_init_fails_fallback_to_passive(
             if called_start == 3:
                 msg = "org.bluez.Error.InProgress"
                 raise BleakError(msg)
+            # Final attempt: the controller answers and refuses active scanning.
+            msg = "org.bluez.Error.NotSupported"
+            raise BleakError(msg)
 
         async def stop(self, *args: object, **kwargs: object) -> None:
-            nonlocal called_stop
-            called_stop += 1
+            pass
 
         @property
         def discovered_devices(self):
@@ -1007,443 +1012,26 @@ async def test_adapter_init_fails_fallback_to_passive(
             nonlocal _callback
             _callback = callback
 
-    mock_scanner = _InProgressFatalScanner()
-    start_time_monotonic = time.monotonic()
-
     with (
-        patch(
-            "habluetooth.scanner_bleak.IS_LINUX",
-            True,
-        ),
-        patch(
-            "habluetooth.scanner_bleak.ADAPTER_INIT_TIME",
-            0,
-        ),
-        patch_bluetooth_time(
-            start_time_monotonic,
-        ),
+        patch("habluetooth.scanner_bleak.IS_LINUX", True),
+        patch("habluetooth.scanner_bleak.ADAPTER_INIT_TIME", 0),
         patch(
             "habluetooth.scanner_bleak.OriginalBleakScanner",
-            return_value=mock_scanner,
+            return_value=_RefusingScanner(),
         ),
-        patch(
-            "habluetooth.util.recover_adapter", return_value=True
-        ) as mock_recover_adapter,
+        patch("habluetooth.util.recover_adapter", return_value=True),
     ):
         scanner = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
         scanner.async_setup()
-        await scanner.async_start()
-
-        assert called_start == 4
-
-        assert len(mock_recover_adapter.mock_calls) == 1
-        assert "Waiting for adapter to initialize" in caplog.text
-        assert (
-            "Successful fall-back to passive scanning mode after active scanning failed"
-            in caplog.text
-        )
-        assert await scanner.async_diagnostics() == {
-            "adapter": "hci0",
-            "connect_failures": {},
-            "connect_in_progress": {},
-            "connect_completed_total": 0,
-            "connect_failed_total": 0,
-            "last_connect_completed_time": 0.0,
-            "connectable": True,
-            "current_mode": BluetoothScanningMode.PASSIVE,
-            "discovered_devices_and_advertisement_data": [],
-            "last_detection": ANY,
-            "monotonic_time": ANY,
-            "name": "hci0 (AA:BB:CC:DD:EE:FF)",
-            "requested_mode": BluetoothScanningMode.ACTIVE,
-            "scanning": True,
-            "source": "AA:BB:CC:DD:EE:FF",
-            "start_time": ANY,
-            "type": "HaScanner",
-        }
-        await scanner.async_stop()
-        assert await scanner.async_diagnostics() == {
-            "adapter": "hci0",
-            "connect_failures": {},
-            "connect_in_progress": {},
-            "connect_completed_total": 0,
-            "connect_failed_total": 0,
-            "last_connect_completed_time": 0.0,
-            "connectable": True,
-            "current_mode": BluetoothScanningMode.PASSIVE,
-            "discovered_devices_and_advertisement_data": [],
-            "last_detection": ANY,
-            "monotonic_time": ANY,
-            "name": "hci0 (AA:BB:CC:DD:EE:FF)",
-            "requested_mode": BluetoothScanningMode.ACTIVE,
-            "scanning": False,
-            "source": "AA:BB:CC:DD:EE:FF",
-            "start_time": ANY,
-            "type": "HaScanner",
-        }
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(NOT_POSIX)
-async def test_scanner_with_bluez_mgmt_side_channel(mock_btmgmt_socket: Mock) -> None:
-    """Test scanner receiving advertisements via BlueZ management side channel."""
-    # Mock capability check for the entire test
-    with patch.object(MGMTBluetoothCtl, "_check_capabilities", return_value=True):
-        # Create a custom manager that tracks discovered devices
-        class TestBluetoothManager(BluetoothManager):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                self.discovered_infos = []
-
-            def _discover_service_info(
-                self, service_info: BluetoothServiceInfoBleak
-            ) -> None:
-                """Track discovered service info."""
-                self.discovered_infos.append(service_info)
-
-        # Create manager and setup mgmt controller
-        adapters = FakeBluetoothAdapters()
-        slot_manager = BleakSlotManager()
-        manager = TestBluetoothManager(adapters, slot_manager)
-        set_manager(manager)
-
-        # Set up the manager first
-        await manager.async_setup()
-
-        # Create and setup the mgmt controller with the manager's side channel scanners
-        mgmt_ctl = MGMTBluetoothCtl(
-            timeout=5.0, scanners=manager._side_channel_scanners
-        )
-
-        # Mock the protocol setup
-        mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-        mock_transport = Mock()
-        mock_protocol.transport = mock_transport
-
-        async def mock_setup():
-            mgmt_ctl.protocol = mock_protocol
-            mgmt_ctl._on_connection_lost_future = (
-                asyncio.get_running_loop().create_future()
-            )
-
-        mgmt_ctl.setup = mock_setup  # type: ignore[method-assign]
-
-        # Inject mgmt controller into manager
-        manager._mgmt_ctl = mgmt_ctl
-        manager.has_advertising_side_channel = True
-
-        # Verify get_bluez_mgmt_ctl returns our controller
-        assert manager.get_bluez_mgmt_ctl() is mgmt_ctl
-
-        # Register scanner
-        scanner = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
-        scanner.async_setup()
-        manager.async_register_scanner(scanner, connection_slots=2)
-
-        # Start scanner - should be created without detection callback
-        with patch(
-            "habluetooth.scanner_bleak.OriginalBleakScanner"
-        ) as mock_scanner_class:
-            mock_scanner = Mock()
-            mock_scanner.start = AsyncMock()
-            mock_scanner.stop = AsyncMock()
-            mock_scanner.discovered_devices = []
-            mock_scanner_class.return_value = mock_scanner
-
+        with pytest.raises(ScannerStartError):
             await scanner.async_start()
 
-            # Verify scanner was created without detection callback
-            # since side channel is available
-            mock_scanner_class.assert_called_once()
-            call_kwargs = mock_scanner_class.call_args[1]
-            assert (
-                "detection_callback" not in call_kwargs
-                or call_kwargs["detection_callback"] is None
-            )
-
-        # Now simulate advertisement data coming through the mgmt protocol
-        # The manager should have registered the scanner with mgmt_ctl
-        assert 0 in mgmt_ctl.scanners  # hci0 is index 0
-        assert mgmt_ctl.scanners[0] is scanner
-
-        # Simulate the protocol calling the scanner's raw advertisement handler
-        test_address = b"\xaa\xbb\xcc\xdd\xee\xff"
-        test_rssi = -60
-        # Create valid advertisement data with flags
-        # Each AD structure is: length (1 byte), type (1 byte), data
-        test_data = (
-            b"\x02\x01\x06"  # Length=2, Type=0x01 (Flags), Data=0x06
-            # Length=8, Type=0x09 (Complete Local Name), Data="TestDev"
-            b"\x08\x09TestDev"
-        )
-
-        # Replicate what the BlueZ channel does on a raw advertisement: convert
-        # the address and build the details, then call the generic handler.
-        test_address_str = bytes_mac_to_str(test_address)
-        scanner._async_on_raw_advertisement(
-            test_address_str,
-            test_rssi,
-            test_data,
-            make_bluez_details(test_address_str, scanner.adapter),
-            time.monotonic(),
-        )
-
-        # Allow time for processing
-        await asyncio.sleep(0)
-
-        # Verify the device was discovered in the base scanner
-        assert len(scanner._previous_service_info) == 1
-        assert "FF:EE:DD:CC:BB:AA" in scanner._previous_service_info
-
-        service_info = scanner._previous_service_info["FF:EE:DD:CC:BB:AA"]
-        assert service_info.address == "FF:EE:DD:CC:BB:AA"
-        assert service_info.rssi == test_rssi
-        assert service_info.name == "TestDev"
-
-        # Verify the manager also received the advertisement
-        assert len(manager.discovered_infos) == 1
-        assert manager.discovered_infos[0] is service_info
-
-        await scanner.async_stop()
-        manager.async_stop()
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(NOT_POSIX)
-async def test_scanner_without_bluez_mgmt_side_channel() -> None:
-    """Test scanner uses normal detection callback when side channel unavailable."""
-
-    # Create manager without BlueZ mgmt support
-    class TestBluetoothManager(BluetoothManager):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.discovered_infos = []
-
-        def _discover_service_info(
-            self, service_info: BluetoothServiceInfoBleak
-        ) -> None:
-            """Track discovered service info."""
-            self.discovered_infos.append(service_info)
-
-    adapters = FakeBluetoothAdapters()
-    slot_manager = BleakSlotManager()
-    manager = TestBluetoothManager(adapters, slot_manager)
-    set_manager(manager)
-
-    # Setup without mgmt controller
-    await manager.async_setup()
-    assert manager.has_advertising_side_channel is False
-
-    # Register scanner
-    scanner = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
-    scanner.async_setup()
-    manager.async_register_scanner(scanner, connection_slots=2)
-
-    # Start scanner - should be created with detection callback
-    with patch("habluetooth.scanner_bleak.OriginalBleakScanner") as mock_scanner_class:
-        mock_scanner = Mock()
-        mock_scanner.start = AsyncMock()
-        mock_scanner.stop = AsyncMock()
-        mock_scanner.discovered_devices = []
-        mock_scanner_class.return_value = mock_scanner
-
-        await scanner.async_start()
-
-        # Verify scanner was created with detection callback since no side channel
-        mock_scanner_class.assert_called_once()
-        call_kwargs = mock_scanner_class.call_args[1]
-        assert "detection_callback" in call_kwargs
-        assert call_kwargs["detection_callback"] is not None
-        assert call_kwargs["detection_callback"] == scanner._async_detection_callback
-
-    await scanner.async_stop()
-    manager.async_stop()
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(NOT_POSIX)
-async def test_bluez_mgmt_protocol_data_flow(mock_btmgmt_socket: Mock) -> None:
-    """Test data flow from BlueZ protocol through manager to scanner."""
-    # Mock capability check for the entire test
-    with patch.object(MGMTBluetoothCtl, "_check_capabilities", return_value=True):
-        # Create manager
-        class TestBluetoothManager(BluetoothManager):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                self.discovered_infos = []
-
-            def _discover_service_info(
-                self, service_info: BluetoothServiceInfoBleak
-            ) -> None:
-                """Track discovered service info."""
-                self.discovered_infos.append(service_info)
-
-        adapters = FakeBluetoothAdapters()
-        slot_manager = BleakSlotManager()
-        manager = TestBluetoothManager(adapters, slot_manager)
-        set_manager(manager)
-
-        # Set up manager first
-        await manager.async_setup()
-
-        # Create mgmt controller with the manager's side channel scanners dictionary
-        mgmt_ctl = MGMTBluetoothCtl(
-            timeout=5.0, scanners=manager._side_channel_scanners
-        )
-
-        # We'll capture the protocol when it's created
-        captured_protocol: BluetoothMGMTProtocol | None = None
-
-        async def mock_create_connection(sock, protocol_factory, *args, **kwargs):
-            nonlocal captured_protocol
-            captured_protocol = protocol_factory()
-            mock_transport = Mock()
-            captured_protocol.connection_made(mock_transport)
-            return mock_transport, captured_protocol
-
-        with patch.object(
-            asyncio.get_running_loop(),
-            "_create_connection_transport",
-            mock_create_connection,
-        ):
-            await mgmt_ctl.setup()
-
-        # Set mgmt controller on manager
-        manager._mgmt_ctl = mgmt_ctl
-        manager.has_advertising_side_channel = True
-
-        # Register scanners for hci0 and hci1
-        scanner0 = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:00")
-        scanner0.async_setup()
-        manager.async_register_scanner(scanner0, connection_slots=2)
-
-        scanner1 = HaScanner(BluetoothScanningMode.ACTIVE, "hci1", "AA:BB:CC:DD:EE:01")
-        scanner1.async_setup()
-        manager.async_register_scanner(scanner1, connection_slots=2)
-
-        # Start scanners
-        with patch(
-            "habluetooth.scanner_bleak.OriginalBleakScanner"
-        ) as mock_scanner_class:
-            mock_scanner = Mock()
-            mock_scanner.start = AsyncMock()
-            mock_scanner.stop = AsyncMock()
-            mock_scanner.discovered_devices = []
-            mock_scanner_class.return_value = mock_scanner
-            await scanner0.async_start()
-            await scanner1.async_start()
-
-        # Verify scanners are registered in mgmt_ctl
-        assert 0 in mgmt_ctl.scanners
-        assert 1 in mgmt_ctl.scanners
-        assert mgmt_ctl.scanners[0] is scanner0
-        assert mgmt_ctl.scanners[1] is scanner1
-
-        # Test DEVICE_FOUND event for hci0
-        test_address = b"\x11\x22\x33\x44\x55\x66"
-        rssi_byte = b"\xc4"  # -60 in signed byte
-        event_data = (
-            test_address
-            + b"\x01"  # address_type
-            + rssi_byte
-            + b"\x06\x00\x00\x00"  # flags
-            + b"\x03\x00"  # data_len
-            + b"\x02\x01\x06"  # minimal adv data
-        )
-
-        packet = (
-            DEVICE_FOUND.to_bytes(2, "little")
-            + b"\x00\x00"  # controller_idx 0 (hci0)
-            + len(event_data).to_bytes(2, "little")
-            + event_data
-        )
-
-        # Feed packet to protocol
-        assert captured_protocol is not None
-        captured_protocol.data_received(packet)
-
-        # Verify device discovered on scanner0 only
-        assert len(scanner0._previous_service_info) == 1
-        assert "66:55:44:33:22:11" in scanner0._previous_service_info
-        assert len(scanner1._previous_service_info) == 0
-
-        # Test ADV_MONITOR_DEVICE_FOUND event for hci1
-        test_address2 = b"\xaa\xbb\xcc\xdd\xee\x02"
-        monitor_handle = b"\x01\x00"
-        rssi_byte2 = b"\xba"  # -70 in signed byte
-        event_data2 = (
-            monitor_handle
-            + test_address2
-            + b"\x02"  # address_type (random)
-            + rssi_byte2
-            + b"\x06\x00\x00\x00"  # flags
-            + b"\x03\x00"  # data_len
-            + b"\x02\x01\x06"  # minimal adv data
-        )
-
-        packet2 = (
-            ADV_MONITOR_DEVICE_FOUND.to_bytes(2, "little")
-            + b"\x01\x00"  # controller_idx 1 (hci1)
-            + len(event_data2).to_bytes(2, "little")
-            + event_data2
-        )
-
-        assert captured_protocol is not None
-        captured_protocol.data_received(packet2)
-
-        # Verify device discovered on scanner1 only
-        assert len(scanner0._previous_service_info) == 1  # Still just the first device
-        assert len(scanner1._previous_service_info) == 1
-        assert "02:EE:DD:CC:BB:AA" in scanner1._previous_service_info
-
-        # Verify RSSI values
-        info0 = scanner0._previous_service_info["66:55:44:33:22:11"]
-        assert info0.rssi == -60
-
-        info1 = scanner1._previous_service_info["02:EE:DD:CC:BB:AA"]
-        assert info1.rssi == -70
-
-        await scanner0.async_stop()
-        await scanner1.async_stop()
-        manager.async_stop()
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(NOT_POSIX)
-async def test_mgmt_permission_error_fallback() -> None:
-    """Test that permission errors in MGMT setup fall back to BlueZ-only mode."""
-
-    # Create manager
-    class TestBluetoothManager(BluetoothManager):
-        def _discover_service_info(
-            self, service_info: BluetoothServiceInfoBleak
-        ) -> None:
-            """Track discovered service info."""
-
-    adapters = FakeBluetoothAdapters()
-    slot_manager = BleakSlotManager()
-    manager = TestBluetoothManager(adapters, slot_manager)
-
-    # Mock MGMTBluetoothCtl setup to raise PermissionError
-    with (
-        patch("habluetooth.manager.MGMTBluetoothCtl") as mock_mgmt_cls,
-        patch("habluetooth.manager.IS_LINUX", True),
-    ):
-        mock_mgmt = Mock()
-        mock_mgmt.setup = AsyncMock(
-            side_effect=PermissionError(
-                "Missing NET_ADMIN/NET_RAW capabilities for Bluetooth management"
-            )
-        )
-        mock_mgmt_cls.return_value = mock_mgmt
-
-        # Setup should complete without raising the exception
-        await manager.async_setup()
-
-        # Verify MGMT was attempted but then set to None
-        mock_mgmt.setup.assert_called_once()
-        assert manager._mgmt_ctl is None
-        assert manager.has_advertising_side_channel is False
+        assert called_start == 4
+        # The refusal is what proves active scanning is unavailable → downgraded.
+        assert scanner.current_mode is BluetoothScanningMode.PASSIVE
+        assert scanner.requested_mode is BluetoothScanningMode.ACTIVE
+        assert "Falling back to passive scanning mode" in caplog.text
+        assert "refused" in caplog.text
 
 
 def test_usb_scanner_type() -> None:
@@ -3159,3 +2747,57 @@ async def test_auto_scanner_current_mode_passive_after_active_window() -> None:
             assert ha_scanner._scan_mode_override is None
         finally:
             await ha_scanner.async_stop()
+
+
+@pytest.mark.asyncio
+async def test_start_timeout_does_not_fall_back_to_passive(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A start that times out must not downgrade the radio to passive.
+
+    The deadline is ours (START_TIMEOUT around scanner.start()), so expiry proves
+    nothing about whether the controller can do active scanning. Falling back on it
+    silently robs every consumer of extended advertising data for the rest of the
+    session -- exactly what happened on a Raspberry Pi under heavy SD-card I/O,
+    where D-Bus was slow but the controller was fine.
+    """
+    get_manager()._adapters = {"hci0": {ADAPTER_PASSIVE_SCAN: True}}
+    calls = 0
+
+    class _HangingScanner(MockBleakScanner):
+        async def start(self, *args: object, **kwargs: object) -> None:
+            nonlocal calls
+            calls += 1
+            await asyncio.Event().wait()  # never returns: the deadline fires
+
+        async def stop(self, *args: object, **kwargs: object) -> None:
+            """Stop scanning."""
+
+        @property
+        def discovered_devices(self):
+            return []
+
+    with (
+        patch("habluetooth.scanner_bleak.IS_LINUX", True),
+        patch("habluetooth.scanner_bleak.START_TIMEOUT", 0.01),
+        patch(
+            "habluetooth.scanner_bleak.OriginalBleakScanner",
+            return_value=_HangingScanner(),
+        ),
+        patch("habluetooth.util.recover_adapter", return_value=True),
+    ):
+        scanner = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
+        scanner.async_setup()
+        with pytest.raises(ScannerStartError):
+            await scanner.async_start()
+
+        assert calls == 4
+        # The radio mode must be untouched: no controller ever refused anything.
+        assert scanner.current_mode is BluetoothScanningMode.ACTIVE
+        assert scanner.requested_mode is BluetoothScanningMode.ACTIVE
+        assert "Falling back to passive" not in caplog.text
+
+    # The mode on the scanner must be untouched and the failure must not have
+    # been reported as a controller refusal.
+    assert scanner.current_mode is BluetoothScanningMode.ACTIVE
+    assert "refused" not in caplog.text

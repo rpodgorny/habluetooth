@@ -234,6 +234,7 @@ class HaScanner(BaseHaScanner):
         "_active_window_handle",
         "_background_tasks",
         "_scan_mode_override",
+        "_attempt",
         "_start_future",
         "_start_stop_lock",
         "mac_address",
@@ -256,6 +257,10 @@ class HaScanner(BaseHaScanner):
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self.scanner: bleak.BleakScanner | None = None
         self._start_future: asyncio.Future[None] | None = None
+        # Attempt number of the start currently in flight; the passive-fallback
+        # decision is made inside the error handlers, which need to know whether
+        # this was the final attempt.
+        self._attempt = 0
         # Set while an on-demand active window (auto-mode) is in flight.
         # When set, `_async_start_attempt` uses this mode instead of
         # `requested_mode`. `requested_mode` itself stays at AUTO so external
@@ -370,6 +375,43 @@ class HaScanner(BaseHaScanner):
                 break
         await self._async_on_successful_start()
 
+    def _async_maybe_fall_back_to_passive(self) -> bool:
+        """Downgrade to passive scanning, but only if the controller said so.
+
+        Called from the error paths that prove the controller refused active
+        scanning, never from a timeout of our own deadline: a start that did not
+        finish in time tells us nothing about what the controller supports, and
+        downgrading on it silently robs every consumer of extended advertising
+        data for the rest of the session.
+
+        Returns True when the mode was changed.
+        """
+        if self._can_fall_back_to_passive:
+            _LOGGER.debug(
+                "%s: Falling back to passive scanning mode after active "
+                "scanning was refused (%s/%s)",
+                self.name,
+                self._attempt,
+                START_ATTEMPTS,
+            )
+            self.set_current_mode(BluetoothScanningMode.PASSIVE)
+            return True
+        _LOGGER.debug(
+            "%s: Not falling back to passive scanning; adapter does not support it",
+            self.name,
+        )
+        return False
+
+    @property
+    def _can_fall_back_to_passive(self) -> bool:
+        """This scanner is allowed to downgrade on refusal."""
+        return (
+            IS_LINUX
+            and self._attempt == START_ATTEMPTS
+            and self.current_mode is BluetoothScanningMode.ACTIVE
+            and self._manager.supports_passive_scan_for(self.adapter)
+        )
+
     async def _async_on_successful_start(self) -> None:
         """Run when the scanner has successfully started."""
         self.scanning = True
@@ -395,32 +437,19 @@ class HaScanner(BaseHaScanner):
         radio_mode = (
             _resolve_radio_mode(effective_mode) if effective_mode is not None else None
         )
+        self._attempt = attempt
         self.set_current_mode(radio_mode)
         # 1st attempt - no auto reset
         # 2nd attempt - try to reset the adapter and wait a bit
         # 3th attempt - no auto reset
-        # 4th attempt - fallback to passive if available
-
-        if (
-            IS_LINUX
-            and attempt == START_ATTEMPTS
-            and radio_mode is BluetoothScanningMode.ACTIVE
-        ):
-            if self._manager.supports_passive_scan_for(self.adapter):
-                _LOGGER.debug(
-                    "%s: Falling back to passive scanning mode "
-                    "after active scanning failed (%s/%s)",
-                    self.name,
-                    attempt,
-                    START_ATTEMPTS,
-                )
-                self.set_current_mode(BluetoothScanningMode.PASSIVE)
-            else:
-                _LOGGER.debug(
-                    "%s: Not falling back to passive scanning; "
-                    "adapter does not support it",
-                    self.name,
-                )
+        # 4th attempt - final attempt, still in the requested radio mode
+        #
+        # Passive fallback is deliberately NOT decided here. Whether active scanning
+        # is impossible is only known once the controller has actually refused it;
+        # starting the last attempt in passive mode pre-emptively downgrades the
+        # radio for every later consumer even when the failure was ours (a slow
+        # D-Bus reply under I/O pressure) rather than the controller's. See
+        # `_maybe_fallback_to_passive` below.
 
         assert self.current_mode is not None  # noqa: S101
         self.scanner = create_bleak_scanner(
@@ -467,10 +496,18 @@ class HaScanner(BaseHaScanner):
             if attempt < START_ATTEMPTS:
                 self._log_start_timeout(attempt)
                 return False
+            # The deadline that expired here is ours (START_TIMEOUT around
+            # `scanner.start()`), so it says nothing about whether the controller
+            # can do active scanning -- only that this attempt did not finish in
+            # time. That is why this path must never conclude "active scanning is
+            # unsupported" and downgrade the radio; the message asks for the one
+            # remedy that fits an indeterminate failure.
             msg = (
                 f"{self.name}: Timed out starting Bluetooth after"
                 f" {START_TIMEOUT} seconds; "
-                "Try power cycling the Bluetooth hardware."
+                "the controller was not asked whether active scanning works, "
+                "so the mode was left unchanged. Try power cycling the "
+                "Bluetooth hardware."
             )
             raise ScannerStartError(msg) from ex
         except BleakError as ex:
@@ -492,6 +529,9 @@ class HaScanner(BaseHaScanner):
             if attempt < START_ATTEMPTS:
                 self._log_start_failed(ex, attempt)
                 return False
+            # The controller answered and refused: this is the one failure that
+            # justifies downgrading the radio.
+            self._async_maybe_fall_back_to_passive()
             msg = (
                 f"{self.name}: Failed to start Bluetooth: {ex}; "
                 "Try power cycling the Bluetooth hardware."
@@ -528,7 +568,7 @@ class HaScanner(BaseHaScanner):
                 "%s: Successful fall-back to passive scanning mode "
                 "after active scanning failed (%s/%s)",
                 self.name,
-                attempt,
+                self._attempt or attempt,
                 START_ATTEMPTS,
             )
         _LOGGER.debug(
