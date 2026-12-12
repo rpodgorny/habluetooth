@@ -241,6 +241,7 @@ class HaScanner(BaseHaScanner):
         "_background_tasks",
         "_scan_mode_override",
         "_attempt",
+        "_active_retry_count",
         "_active_retry_handle",
         "_start_future",
         "_start_stop_lock",
