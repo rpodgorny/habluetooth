@@ -111,6 +111,12 @@ ADAPTER_INIT_TIME = 1.5
 
 START_ATTEMPTS = 4
 
+# Back-off for re-trying ACTIVE scanning after a downgrade to passive. A downgrade
+# is a statement about one moment, not a permanent verdict: when it was caused by a
+# busy bus or an adapter mid-recovery, staying passive forever costs every consumer
+# on the host its scan responses. The last value repeats.
+ACTIVE_RETRY_DELAYS = (300.0, 900.0, 3600.0, 7200.0)
+
 SCANNING_MODE_TO_BLEAK = {
     BluetoothScanningMode.ACTIVE: "active",
     BluetoothScanningMode.PASSIVE: "passive",
@@ -235,6 +241,7 @@ class HaScanner(BaseHaScanner):
         "_background_tasks",
         "_scan_mode_override",
         "_attempt",
+        "_active_retry_handle",
         "_start_future",
         "_start_stop_lock",
         "mac_address",
@@ -261,6 +268,10 @@ class HaScanner(BaseHaScanner):
         # decision is made inside the error handlers, which need to know whether
         # this was the final attempt.
         self._attempt = 0
+        # One-shot timer that retries ACTIVE after a downgrade. See
+        # `_schedule_active_retry`.
+        self._active_retry_handle: asyncio.TimerHandle | None = None
+        self._active_retry_count = 0
         # Set while an on-demand active window (auto-mode) is in flight.
         # When set, `_async_start_attempt` uses this mode instead of
         # `requested_mode`. `requested_mode` itself stays at AUTO so external
@@ -395,12 +406,73 @@ class HaScanner(BaseHaScanner):
                 START_ATTEMPTS,
             )
             self.set_current_mode(BluetoothScanningMode.PASSIVE)
+            self._schedule_active_retry()
             return True
         _LOGGER.debug(
             "%s: Not falling back to passive scanning; adapter does not support it",
             self.name,
         )
         return False
+
+    def _schedule_active_retry(self) -> None:
+        """Come back to ACTIVE later, in case the downgrade was temporary.
+
+        A downgrade is a decision about *that* moment. The reasons for it are
+        often transient -- a busy bus, an adapter that was mid-recovery, a host
+        under I/O pressure -- while the cost of staying passive is permanent:
+        every consumer on the host loses extended advertising (scan responses)
+        for as long as the process lives.
+
+        So the scanner re-tries the requested mode on a widening schedule, and
+        each attempt is bounded by the same START_TIMEOUT. If it succeeds the
+        handle is dropped and the radio stays ACTIVE; if it is refused again the
+        `_async_maybe_fall_back_to_passive` path re-arms the next, longer delay.
+        """
+        if self.requested_mode is not BluetoothScanningMode.ACTIVE:
+            return  # only an ACTIVE request can be retried
+        if self._active_retry_handle is not None:
+            self._active_retry_handle.cancel()
+            self._active_retry_handle = None
+        delay = ACTIVE_RETRY_DELAYS[min(self._active_retry_count, len(ACTIVE_RETRY_DELAYS) - 1)]
+        self._active_retry_count += 1
+        assert self._loop is not None  # noqa: S101
+        _LOGGER.debug(
+            "%s: will retry active scanning in %s s (attempt %s)",
+            self.name,
+            delay,
+            self._active_retry_count,
+        )
+        self._active_retry_handle = self._loop.call_later(
+            delay, self._async_retry_active
+        )
+
+    def _async_retry_active(self) -> None:
+        """Timer callback: try the requested ACTIVE mode again."""
+        self._active_retry_handle = None
+        if self.requested_mode is not BluetoothScanningMode.ACTIVE:
+            return
+        task = self._loop.create_task(self._async_do_retry_active())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _async_do_retry_active(self) -> None:
+        """Restart the scanner in the requested mode, once."""
+        async with self._start_stop_lock:
+            attempted = self.current_mode
+            if attempted is BluetoothScanningMode.ACTIVE:
+                return  # already back
+            _LOGGER.debug("%s: retrying active scanning", self.name)
+            try:
+                await self._async_stop_scanner()
+                self.set_current_mode(BluetoothScanningMode.ACTIVE)
+                await self._async_start()
+            except ScannerStartError:
+                # `_async_maybe_fall_back_to_passive` has re-armed the retry.
+                return
+            except Exception:  # noqa: BLE001 - a retry must never kill the scanner
+                _LOGGER.exception("%s: active retry failed", self.name)
+                self.set_current_mode(attempted)
+                self._schedule_active_retry()
 
     @property
     def _can_fall_back_to_passive(self) -> bool:
@@ -543,6 +615,11 @@ class HaScanner(BaseHaScanner):
         finally:
             self._start_future = None
 
+        if self.current_mode is BluetoothScanningMode.ACTIVE:
+            # Active scanning works again: forget the back-off so a later
+            # downgrade starts from the shortest delay.
+            self._active_retry_count = 0
+            self._cancel_active_retry()
         self._log_start_success(attempt, radio_mode)
         self._on_start_success()
         return True
@@ -734,6 +811,8 @@ class HaScanner(BaseHaScanner):
 
     async def async_stop(self) -> None:
         """Stop bluetooth scanner."""
+        # A deliberate stop must not be undone by a pending retry.
+        self._cancel_active_retry()
         if self._start_future is not None and not self._start_future.done():
             self._start_future.set_exception(_AbortStartError())
         async with self._start_stop_lock:
@@ -990,6 +1069,12 @@ class HaScanner(BaseHaScanner):
         self.set_current_mode(radio_mode)
         restore_discoveries_sync(self.scanner, self.adapter)
         return True
+
+    def _cancel_active_retry(self) -> None:
+        """Drop a pending ACTIVE retry (stopping, or already active)."""
+        if self._active_retry_handle is not None:
+            self._active_retry_handle.cancel()
+            self._active_retry_handle = None
 
     async def _async_stop_scanner(self) -> None:
         """Stop bluetooth discovery under the lock."""

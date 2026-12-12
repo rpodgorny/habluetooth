@@ -2801,3 +2801,97 @@ async def test_start_timeout_does_not_fall_back_to_passive(
     # been reported as a controller refusal.
     assert scanner.current_mode is BluetoothScanningMode.ACTIVE
     assert "refused" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_downgrade_schedules_an_active_retry() -> None:
+    """A downgrade to passive must not be permanent: ACTIVE is retried later.
+
+    Staying passive forever costs every consumer on the host its scan responses,
+    and the cause of the downgrade is often transient (busy bus, adapter mid-recovery,
+    host under I/O pressure). So a retry is armed on a widening schedule.
+    """
+    get_manager()._adapters = {"hci0": {ADAPTER_PASSIVE_SCAN: True}}
+
+    class _RefusingScanner(MockBleakScanner):
+        async def start(self, *args: object, **kwargs: object) -> None:
+            if kwargs.get("scanning_mode") == "passive":
+                return
+            msg = "org.bluez.Error.NotSupported"
+            raise BleakError(msg)
+
+        async def stop(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        @property
+        def discovered_devices(self):
+            return []
+
+        def register_detection_callback(self, _callback) -> None:
+            pass
+
+    with (
+        patch("habluetooth.scanner_bleak.IS_LINUX", True),
+        patch("habluetooth.scanner_bleak.ADAPTER_INIT_TIME", 0),
+        patch(
+            "habluetooth.scanner_bleak.OriginalBleakScanner",
+            return_value=_RefusingScanner(),
+        ),
+        patch("habluetooth.util.recover_adapter", return_value=True),
+    ):
+        scanner = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
+        scanner.async_setup()
+        with pytest.raises(ScannerStartError):
+            await scanner.async_start()
+
+        assert scanner.current_mode is BluetoothScanningMode.PASSIVE
+        # The retry must be armed, not forgotten.
+        assert scanner._active_retry_handle is not None
+        # ... and a deliberate stop must drop it.
+        await scanner.async_stop()
+        assert scanner._active_retry_handle is None
+
+
+@pytest.mark.asyncio
+async def test_active_retry_restores_active_mode() -> None:
+    """When the controller recovers, the retry puts the radio back into ACTIVE."""
+    get_manager()._adapters = {"hci0": {ADAPTER_PASSIVE_SCAN: True}}
+    state = {"allow_active": False}
+
+    class _FlakyScanner(MockBleakScanner):
+        async def start(self, *args: object, **kwargs: object) -> None:
+            if not state["allow_active"]:
+                msg = "org.bluez.Error.NotSupported"
+                raise BleakError(msg)
+
+        async def stop(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        @property
+        def discovered_devices(self):
+            return []
+
+        def register_detection_callback(self, _callback) -> None:
+            pass
+
+    with (
+        patch("habluetooth.scanner_bleak.IS_LINUX", True),
+        patch("habluetooth.scanner_bleak.ADAPTER_INIT_TIME", 0),
+        patch(
+            "habluetooth.scanner_bleak.OriginalBleakScanner",
+            return_value=_FlakyScanner(),
+        ),
+        patch("habluetooth.util.recover_adapter", return_value=True),
+    ):
+        scanner = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
+        scanner.async_setup()
+        with pytest.raises(ScannerStartError):
+            await scanner.async_start()
+        assert scanner.current_mode is BluetoothScanningMode.PASSIVE
+
+        # The controller recovers; the retry path must bring ACTIVE back.
+        state["allow_active"] = True
+        await scanner._async_do_retry_active()
+
+        assert scanner.current_mode is BluetoothScanningMode.ACTIVE
+        assert scanner._active_retry_count == 0

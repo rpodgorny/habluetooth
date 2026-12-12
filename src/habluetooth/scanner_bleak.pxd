@@ -21,6 +21,8 @@ cdef class HaScanner(BaseHaScanner):
     cdef public object _start_future
     cdef public object _scan_mode_override
     cdef public int _attempt
+    cdef public object _active_retry_handle
+    cdef public int _active_retry_count
     cdef public object _active_window_handle
     cdef public double _active_window_end
 
